@@ -21,8 +21,11 @@ class AdminNgsRedisConfigurationController extends ModuleAdminController
     public function initContent()
     {
         parent::initContent();
-        
+
         $this->content .= $this->renderForm();
+        $this->content .= '<form id="ngs-redis-clear-cache-form" method="post" style="display:none" action="'
+            . htmlspecialchars(self::$currentIndex . '&token=' . $this->token, ENT_QUOTES, 'UTF-8') . '">'
+            . '<input type="hidden" name="clear_cache" value="1"></form>';
         $this->context->smarty->assign('content', $this->content);
     }
 
@@ -517,8 +520,48 @@ class AdminNgsRedisConfigurationController extends ModuleAdminController
         return $this->context->smarty->fetch(_PS_MODULE_DIR_ . 'ngs_redis/views/templates/admin/stats.tpl');
     }
 
+    /**
+     * Actions of this page. They change the Redis configuration, flush the
+     * cache or rewrite app/config/parameters.php, so they are accepted only
+     * from a POST form and only from employees allowed to edit: Tools::isSubmit()
+     * also reads the query string, and a plain link carrying the admin token
+     * was enough to trigger them.
+     */
+    private const ACTIONS = [
+        'submitAddconfiguration',
+        'submitTestConnection',
+        'submitFlushCache',
+        'submitForceEnable',
+        'submitClearAllCaches',
+        'clear_cache',
+    ];
+
     public function postProcess()
     {
+        $requested = null;
+        foreach (self::ACTIONS as $action) {
+            if (Tools::isSubmit($action)) {
+                $requested = $action;
+                break;
+            }
+        }
+
+        if ($requested === null) {
+            return;
+        }
+
+        if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+            $this->errors[] = $this->module->l('This action must be submitted from its button, not from a link.');
+
+            return;
+        }
+
+        if (!$this->access('edit')) {
+            $this->errors[] = $this->module->l('You do not have permission to change the Redis cache.');
+
+            return;
+        }
+
         if (Tools::isSubmit('submitAddconfiguration')) {
             $host = Tools::getValue('NGS_REDIS_HOST');
             $port = Tools::getValue('NGS_REDIS_PORT');
@@ -585,11 +628,15 @@ class AdminNgsRedisConfigurationController extends ModuleAdminController
             }
 
             $config['parameters']['ps_cache_enable'] = true;
-            $config['parameters']['ps_caching_system'] = 'CacheRedis';
-            $config['parameters']['ps_caching'] = 'CacheRedis';
+            // Same value as the Performance page: the module's disable()
+            // recognises it and switches the cache off before the overrides
+            // are removed.
+            $config['parameters']['ps_caching'] = 'Redis';
+            unset($config['parameters']['ps_caching_system']); // not a PrestaShop parameter
 
             $content = "<?php return " . var_export($config, true) . ";";
             if (file_put_contents($configFile, $content)) {
+                Ngs_Redis::refreshParametersCache($configFile);
                 $this->confirmations[] = $this->module->l('Redis has been forced as the caching system in parameters.php');
             } else {
                 $this->errors[] = $this->module->l('Failed to write to parameters.php. Check permissions.');
@@ -601,8 +648,11 @@ class AdminNgsRedisConfigurationController extends ModuleAdminController
 
     public function initPageHeaderToolbar()
     {
+        // Submits the hidden POST form printed by initContent(): flushing the
+        // cache is an action, it must not be reachable with a plain link.
         $this->page_header_toolbar_btn['clear_cache'] = [
-            'href' => self::$currentIndex . '&token=' . $this->token . '&clear_cache=1',
+            'href' => '#',
+            'js' => "document.getElementById('ngs-redis-clear-cache-form').submit(); return false;",
             'desc' => $this->module->l('Clear Redis Cache'),
             'icon' => 'process-icon-eraser',
         ];
