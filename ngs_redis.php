@@ -119,18 +119,64 @@ class Ngs_Redis extends Module
 
         $config = require $parametersFile;
 
+        // Both values select this module's cache: «Redis» is written by the
+        // Performance page, «CacheRedis» by older «Force enable» versions.
+        // Leaving the cache on with either one while the overrides are being
+        // removed would make PrestaShop instantiate a class that no longer
+        // exists, and every page would fail.
         if (
             isset($config['parameters']['ps_cache_enable']) &&
             $config['parameters']['ps_cache_enable'] === true &&
             isset($config['parameters']['ps_caching']) &&
-            $config['parameters']['ps_caching'] === 'Redis'
+            in_array($config['parameters']['ps_caching'], ['Redis', 'CacheRedis'], true)
         ) {
 
             $content = file_get_contents($parametersFile);
             // Safely replace true with false for ps_cache_enable
             $content = preg_replace("/('ps_cache_enable'\s*=>\s*)true/", "$1false", $content);
 
-            file_put_contents($parametersFile, $content);
+            if (file_put_contents($parametersFile, $content) !== false) {
+                self::refreshParametersCache($parametersFile);
+            }
+        }
+    }
+
+    /**
+     * Makes a change to app/config/parameters.php effective immediately.
+     *
+     * PrestaShop does not read parameters.php at every request: it reads a
+     * copy, var/cache/<env>/appParameters.php, and rebuilds it only when
+     * parameters.php is newer (one second precision). When the copy was
+     * rebuilt in the same second (or PHP-FPM's opcache still serves the old
+     * parameters.php and the copy is rebuilt from it), the old values stay:
+     * after disable() the shop would keep the Redis cache on while the
+     * overrides are gone, and every page would fail.
+     *
+     * So the opcache entry is invalidated and every existing copy is rewritten
+     * with the new values, in the same format PrestaShop uses.
+     *
+     * @param string $parametersFile
+     */
+    public static function refreshParametersCache($parametersFile)
+    {
+        if (function_exists('opcache_invalidate')) {
+            @opcache_invalidate($parametersFile, true);
+        }
+
+        $config = require $parametersFile;
+        if (!is_array($config)) {
+            return;
+        }
+
+        $content = '<?php return ' . var_export($config, true) . ';' . "\n";
+        foreach (glob(_PS_ROOT_DIR_ . '/var/cache/*/appParameters.php') ?: [] as $cached) {
+            if (@file_put_contents($cached, $content) === false) {
+                // Cannot rewrite it: remove it, PrestaShop rebuilds it.
+                @unlink($cached);
+            }
+            if (function_exists('opcache_invalidate')) {
+                @opcache_invalidate($cached, true);
+            }
         }
     }
 

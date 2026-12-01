@@ -39,8 +39,12 @@ namespace {
         public $errors = [];
         public $confirmations = [];
         public $content = '';
+        public static $canEdit = true;
+        public function access($action, $disable = false) { return self::$canEdit; }
     }
     class AdminController { public static $currentIndex = ''; }
+    // Page actions are accepted only from a POST form (see postProcess()).
+    $_SERVER['REQUEST_METHOD'] = 'POST';
     class Configuration
     {
         public static $values = [];
