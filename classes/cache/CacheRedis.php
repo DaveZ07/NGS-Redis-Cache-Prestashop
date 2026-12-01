@@ -195,17 +195,35 @@ class CacheRedis extends CacheCore
         }
 
         $key = $this->getQueryHash($query);
-        if ($this->_set($key, $result, $this->query_ttl)) {
-            $tables = $this->extractTables($query);
-            foreach ($tables as $table) {
-                $tagKey = 'tag:' . $table;
+
+        // The table index is written BEFORE the result: if indexing fails the
+        // result is not cached at all. Caching it first would leave a result
+        // that no write to its tables could ever invalidate.
+        $tables = $this->extractTables($query);
+        if (empty($tables)) {
+            // No shop table (SELECT NOW(), SELECT FOUND_ROWS(), ...): nothing
+            // could ever invalidate it, and such results change at every call.
+            return;
+        }
+
+        foreach ($tables as $table) {
+            $tagKey = 'tag:' . $table;
+            $tagged = $this->safeCall(function () use ($tagKey, $key) {
                 $this->client->sadd($tagKey, [$key]);
                 if ($this->query_ttl > 0) {
                     // Keep query keys and their tag index on the same retention window.
                     $this->client->expire($tagKey, $this->query_ttl);
                 }
+
+                return true;
+            }, false);
+
+            if (!$tagged) {
+                return;
             }
         }
+
+        $this->_set($key, $result, $this->query_ttl);
     }
 
     public function getQueryHash($query)
@@ -267,17 +285,30 @@ class CacheRedis extends CacheCore
 
     protected function extractTables($query)
     {
-        preg_match_all(
-            '/(?:FROM|JOIN|UPDATE|INTO)\s+[`]?(' . preg_quote(_DB_PREFIX_, '/') . '[a-zA-Z0-9_-]+)[`]?/i',
-            $query,
-            $matches
-        );
+        $prefix = preg_quote(_DB_PREFIX_, '/');
+        $table = '`?' . $prefix . '[a-zA-Z0-9_-]+`?';
+        $alias = '(?:\s+(?:AS\s+)?`?(?!(?:WHERE|SET|ON|USING|LEFT|RIGHT|INNER|OUTER|CROSS|NATURAL|STRAIGHT_JOIN|JOIN|GROUP|ORDER|LIMIT|HAVING|UNION|VALUES|SELECT|FOR|LOCK)\b)[a-zA-Z0-9_]+`?)?';
 
-        if (!empty($matches[1])) {
-            return array_unique($matches[1]);
+        // A table reference may be a comma separated list
+        // («FROM ps_a a, ps_b b»): every table in the list is involved,
+        // and a missing one would never be invalidated.
+        if (!preg_match_all(
+            '/(?:FROM|JOIN|UPDATE|INTO)\s+(' . $table . $alias . '(?:\s*,\s*' . $table . $alias . ')*)/i',
+            $query,
+            $lists
+        )) {
+            return [];
         }
 
-        return [];
+        $tables = [];
+        foreach ($lists[1] as $list) {
+            preg_match_all('/`?(' . $prefix . '[a-zA-Z0-9_-]+)`?/i', $list, $names);
+            foreach ($names[1] as $name) {
+                $tables[] = $name;
+            }
+        }
+
+        return array_values(array_unique($tables));
     }
 
     /**
@@ -301,12 +332,16 @@ class CacheRedis extends CacheCore
         foreach ($tables as $table) {
             $tagKey = 'tag:' . $table;
 
-            // Get all keys associated with this table
-            $keys = $this->client->smembers($tagKey);
-            if (!empty($keys)) {
-                $this->client->del($keys);
-            }
-            $this->client->del([$tagKey]);
+            $this->safeCall(function () use ($tagKey) {
+                // Get all keys associated with this table
+                $keys = $this->client->smembers($tagKey);
+                if (!empty($keys)) {
+                    $this->client->del($keys);
+                }
+                $this->client->del([$tagKey]);
+
+                return true;
+            }, false);
         }
     }
 
@@ -348,11 +383,13 @@ class CacheRedis extends CacheCore
             return false;
         }
 
-        if ($ttl === 0) {
-            return $this->client->set($key, $encoded);
-        }
+        return (bool) $this->safeCall(function () use ($key, $encoded, $ttl) {
+            if ((int) $ttl === 0) {
+                return $this->client->set($key, $encoded);
+            }
 
-        return $this->client->setex($key, $ttl, $encoded);
+            return $this->client->setex($key, (int) $ttl, $encoded);
+        }, false);
     }
 
     protected function _get($key)
@@ -361,7 +398,9 @@ class CacheRedis extends CacheCore
             return false;
         }
 
-        $value = $this->client->get($key);
+        $value = $this->safeCall(function () use ($key) {
+            return $this->client->get($key);
+        }, null);
         if ($value === null || $value === false) {
             return false;
         }
@@ -504,7 +543,9 @@ class CacheRedis extends CacheCore
             return false;
         }
 
-        return (bool)$this->client->exists($key);
+        return (bool) $this->safeCall(function () use ($key) {
+            return $this->client->exists($key);
+        }, false);
     }
 
     protected function _delete($key)
@@ -513,7 +554,9 @@ class CacheRedis extends CacheCore
             return false;
         }
 
-        return (bool)$this->client->del($key);
+        return (bool) $this->safeCall(function () use ($key) {
+            return $this->client->del($key);
+        }, false);
     }
 
     protected function _writeKeys()
@@ -527,6 +570,35 @@ class CacheRedis extends CacheCore
             return false;
         }
 
-        return $this->client->flushdb();
+        return $this->safeCall(function () {
+            return $this->client->flushdb();
+        }, false);
+    }
+
+    /**
+     * Runs a Redis command without ever letting a Redis failure break the
+     * page: a cache must fail open. On the first error (server down,
+     * timeout, «OOM command not allowed», ...) the cache is switched off for
+     * the rest of the request, so that every following query goes straight
+     * to the database instead of waiting for another timeout.
+     *
+     * @param callable $command
+     * @param mixed $default value returned when the command fails
+     *
+     * @return mixed
+     */
+    protected function safeCall(callable $command, $default)
+    {
+        if (!$this->is_connected) {
+            return $default;
+        }
+
+        try {
+            return $command();
+        } catch (\Throwable $e) {
+            $this->is_connected = false;
+
+            return $default;
+        }
     }
 }
